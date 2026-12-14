@@ -1,7 +1,7 @@
 ---
-title: "Client Report - [Insert Project Title]"
-subtitle: "Course DS 250"
-author: "[STUDENT NAME]"
+title: "Lifestyle, Inflammation, and Genetics in Rheumatoid Arthritis"
+subtitle: "Combining NHANES Cohort Data and GWAS Summary Statistics"
+author: "Sarah Wilde"
 format:
   html:
     self-contained: true
@@ -25,4 +25,673 @@ execute:
     
 ---
 
-### Paste in a template
+## Overview
+
+Rheumatoid Arthritis (RA) is a chronic systemic autoimmune disease driven by an interplay between genetic susceptibility and modifiable lifestyle or metabolic factors. To examine both sides of this picture, this case study integrates **three complementary data layers**:
+
+1. **Primary NHANES Survey Dataset:** An unscreened population sample ($n = 45,462$, ages $0\text{–}80$) containing raw dietary, inflammatory, and anthropometric records across childhood and adulthood.
+2. **Screened Adult NHANES Cohort:** A cleaned analytic cohort ($n = 13,273$, ages $20\text{–}80$) with standardized RA status, body composition metrics, physical activity levels, and cardiometabolic indicators.
+3. **GWAS Summary Statistics:** Genome-wide association summary statistics retrieved directly from the EBI GWAS Catalog, identifying genetic variants associated with Rheumatoid Arthritis ($p < 1 \times 10^{-5}$).
+
+Because NHANES captures individual-level lifestyle and inflammatory phenotypes while the genome-wide study captures variant-level genetic risk across the genome, analyzing them as parallel layers provides a broader view of RA than either source alone.
+
+```{r}
+library(downloader)
+library(readr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+library(fs)
+```
+
+```{r}
+primary_nhanes <- read_csv("The primary data of this research..csv", show_col_types = FALSE)
+final_nhanes   <- read_csv("The final data after screening.csv", show_col_types = FALSE)
+```
+
+```{r}
+nhanes_vars <- final_nhanes %>%
+  mutate(
+    ra_status = factor(
+      RheumatoidArthritis,
+      levels = c(0, 1),
+      labels = c("No RA", "RA")
+    ),
+    ra_bin = ifelse(RheumatoidArthritis == 1, 1, 0),
+    age_group = cut(
+      Age,
+      breaks = c(19, 34, 49, 64, 80),
+      labels = c("20-34", "35-49", "50-64", "65-80")
+    ),
+    Gender = factor(Gender),
+    Hypertension = factor(Hypertension),
+    Diabetes = factor(Diabetes),
+    Hyperlipidemia = factor(Hyperlipidemia)
+  )
+
+nhanes_clean <- nhanes_vars %>%
+  filter(!is.na(ra_status))
+
+age_df <- nhanes_clean %>%
+  filter(!is.na(age_group))
+
+anthro_df <- nhanes_clean %>%
+  filter(!is.na(BRI))
+
+model_df <- nhanes_clean %>%
+  filter(
+    !is.na(ra_bin), !is.na(Age), !is.na(Gender),
+    !is.na(BMI), !is.na(Hypertension), !is.na(Diabetes), !is.na(Hyperlipidemia)
+  )
+```
+
+## Part 1: Who Has RA in the Adult Cohort, and How Does Body Composition Differ?
+
+#### RA Prevalence Rises Sharply Across Adulthood
+
+Before examining diet or physical activity, it is critical to establish how strongly RA tracks with age. In the screened adult cohort, RA is rare among young adults (20-34) but represents a steadily growing share of participants across midlife (35-49 and 50-64) and older adulthood (65-80). Any downstream comparison of lifestyle metrics between RA and No RA groups must therefore account for this underlying age gradient.
+
+```{r}
+age_summary <- age_df %>%
+  count(age_group, ra_status) %>%
+  group_by(age_group) %>%
+  mutate(prop = n / sum(n)) %>%
+  ungroup()
+
+ggplot(age_summary, aes(x = age_group, y = prop, fill = ra_status)) +
+  geom_col(width = 0.65) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  labs(
+    title = "Rheumatoid Arthritis Share by Age Group",
+    subtitle = "Screened NHANES cohort • Within-group proportions",
+    x = "Age Group (Years)",
+    y = "Share of Group",
+    fill = "Status"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
+```
+
+#### Central Adiposity (BRI) Is Elevated Among Adults With RA
+
+Beyond overall body weight, central adiposity is measured here via the Body Roundness Index (BRI) which captures visceral fat distribution closely linked to systemic inflammation. Participants with RA exhibit a noticeably higher median of BRI compared to adults without RA, reinforcing the connection between metabolic health and chronic inflammatory disease. Because RA becomes more common with age and older adults and women often differ in body fat distribution, part of this raw gap reflects group differences rather than RA alone, which is why in later sections comparisons will be broken down by age and sex.
+
+```{r}
+ggplot(anthro_df, aes(x = ra_status, y = BRI, fill = ra_status)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.65, width = 0.5) +
+  geom_jitter(width = 0.15, alpha = 0.15, size = 1, color = "grey25") +
+  labs(
+    title = "Body Roundness Index (BRI) by RA Status",
+    subtitle = "Screened NHANES cohort • Boxplot with jittered participants",
+    x = NULL,
+    y = "BRI",
+    fill = "Status"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "none",
+    panel.grid.minor = element_blank()
+  )
+```
+
+## Part 2: The Calorie–BMI Relationship Across Activity Levels and Age Groups
+
+#### Higher BMI Despite Lower Reported Calorie Intake Across Activity Tiers
+
+A common assumption is that higher BMI stems directly from higher daily calorie consumption. Breaking the cohort down by physical activity level reveals a more nuanced pattern:
+
+RA prevalence is lowest in vigorous activity: Participants reporting vigorous physical activity show the lowest RA prevalence, whereas moderate, other, and sedentary groups show substantially higher rates.
+
+Higher BMI alongside lower calories: Within every single activity category, adults with RA have a higher mean BMI than adults without RA, yet simultaneously report lower mean daily calorie intake.
+
+```{r}
+act_df <- nhanes_vars %>%
+  filter(
+    !is.na(RheumatoidArthritis),
+    !is.na(PhysicalActivity),
+    !is.na(BMI),
+    !is.na(CalorieConsumption)
+  ) %>%
+  mutate(
+    activity_lvl = factor(
+      PhysicalActivity,
+      levels = c("Vigorous activity", "Moderate activity", "Other", "Sedentary")
+    )
+  )
+
+pa_rates <- act_df %>%
+  group_by(activity_lvl, .drop = FALSE) %>%
+  summarise(
+    n = n(),
+    ra_pct = mean(RheumatoidArthritis == 1) * 100,
+    .groups = "drop"
+  )
+
+pa_means <- act_df %>%
+  group_by(activity_lvl, ra_status, .drop = FALSE) %>%
+  summarise(
+    mean_bmi = mean(BMI),
+    mean_cal = mean(CalorieConsumption),
+    .groups = "drop"
+  ) %>%
+  tidyr::pivot_longer(
+    cols = c(mean_bmi, mean_cal),
+    names_to = "metric",
+    values_to = "value"
+  ) %>%
+  mutate(
+    metric_label = ifelse(
+      metric == "mean_bmi",
+      "Mean BMI",
+      "Mean Calorie Consumption (kcal)"
+    )
+  )
+
+p_rate <- ggplot(pa_rates, aes(x = activity_lvl, y = ra_pct)) +
+  geom_col(fill = "#4C72B0", width = 0.65) +
+  scale_y_continuous(labels = function(x) paste0(x, "%"), limits = c(0, 13)) +
+  labs(
+    title = "A. RA Rate by Activity",
+    x = NULL,
+    y = "RA Prevalence (%)"
+  ) +
+  theme_minimal(base_size = 10.5) +
+  theme(
+    axis.text.x = element_text(angle = 20, hjust = 1),
+    panel.grid.minor = element_blank()
+  )
+
+p_metrics <- ggplot(pa_means, aes(x = activity_lvl, y = value, fill = ra_status)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  facet_wrap(~ metric_label, scales = "free_y") +
+  labs(
+    title = "B. Mean BMI and Calorie Intake by Activity and RA Status",
+    x = NULL,
+    y = NULL,
+    fill = "Status"
+  ) +
+  theme_minimal(base_size = 10.5) +
+  theme(
+    axis.text.x = element_text(angle = 20, hjust = 1),
+    panel.grid.minor = element_blank()
+  )
+
+library(patchwork)
+p_rate + p_metrics + plot_layout(widths = c(1, 2))
+```
+
+#### Does Age Explain the Calorie–BMI Relationship in RA?
+
+Because adults with RA are older on average and older adults generally eat fewer calories with slower metabolisms, it is essential to test whether the calorie–BMI pattern holds within the same age brackets. Stratifying by age confirms that higher BMI among RA participants persists in every age group (20-34 through 65-80), peaking in midlife (35-49). Meanwhile, the calorie gap is widest in younger adults (20-34 and 35-49) and narrows considerably in older age brackets (50-64 and 65-80). This suggests that age alone does not explain away the elevated BMI in RA, and points toward post-diagnosis dietary changes, reduced energy expenditure from joint pain, medication effects (such as corticosteroids), bodily reactions to inflammation, and recall underreporting at higher BMIs.
+
+```{r}
+age_metrics_df <- nhanes_vars %>%
+  filter(
+    !is.na(RheumatoidArthritis),
+    !is.na(Age),
+    !is.na(BMI),
+    !is.na(CalorieConsumption)
+  ) %>%
+  mutate(
+    age_group = cut(
+      Age,
+      breaks = c(19, 34, 49, 64, 80),
+      labels = c("20-34", "35-49", "50-64", "65-80")
+    )
+  )
+
+age_means <- age_metrics_df %>%
+  group_by(age_group, ra_status, .drop = FALSE) %>%
+  summarise(
+    n = n(),
+    mean_bmi = mean(BMI),
+    mean_cal = mean(CalorieConsumption),
+    .groups = "drop"
+  ) %>%
+  tidyr::pivot_longer(
+    cols = c(mean_bmi, mean_cal),
+    names_to = "metric",
+    values_to = "value"
+  ) %>%
+  mutate(
+    metric_label = ifelse(
+      metric == "mean_bmi",
+      "Mean BMI",
+      "Mean Calorie Consumption (kcal)"
+    )
+  )
+
+ggplot(age_means, aes(x = age_group, y = value, fill = ra_status)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  facet_wrap(~ metric_label, scales = "free_y") +
+  labs(
+    title = "Mean BMI and Calorie Intake Across Age Groups by RA Status",
+    subtitle = "Screened NHANES cohort • Grouped by age bracket and RA status",
+    x = "Age Group (Years)",
+    y = NULL,
+    fill = "Status"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
+```
+
+## Part 3: Dietary Inflammation (DII) From Childhood Through Adulthood
+
+#### Early-Life Inflammatory Diet Patterns in Youth
+
+If total calorie count does not explain elevated BMI in RA, dietary inflammatory can be used and scored via the Dietary Inflammatory Index (DII) in the Primary NHANES data, it offers a closer look at diet quality. It is important to note that DII does not measure the impact on the body but only the predictive inflammatory potential. Although NHANES does not record adult RA diagnoses for participants under age 18, evaluating DII across developmental bands (0-5, 6-11, and 12-17) establishes an early-life baseline without confounding from normal growth differences in waist size or total calories. Across all three youth brackets, females exhibit higher mean DII scores than males, with the sex gap widening most sharply in adolescence (12-17).
+
+```{r}
+youth_dii_vars <- primary_nhanes %>%
+  mutate(
+    age_band = cut(
+      RIDAGEYR,
+      breaks = c(-1, 5, 11, 17),
+      labels = c("0-5", "6-11", "12-17")
+    ),
+    sex_label = factor(
+      RIAGENDR,
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    )
+  )
+
+youth_dii_df <- youth_dii_vars %>%
+  filter(
+    !is.na(RIDAGEYR),
+    RIDAGEYR < 18,
+    !is.na(age_band),
+    !is.na(sex_label),
+    !is.na(DII)
+  )
+
+youth_dii_summary <- youth_dii_df %>%
+  group_by(age_band, sex_label, .drop = FALSE) %>%
+  summarise(
+    n = n(),
+    mean_dii = mean(DII),
+    sd_dii = sd(DII),
+    .groups = "drop"
+  )
+
+ggplot(youth_dii_summary, aes(x = age_band, y = mean_dii, fill = sex_label)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  geom_errorbar(
+    aes(ymin = mean_dii - sd_dii, ymax = mean_dii + sd_dii),
+    position = position_dodge(width = 0.72),
+    width = 0.2,
+    color = "grey30"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+  labs(
+    title = "Youth (<18) Dietary Inflammatory Index (DII) by Age Band and Sex",
+    subtitle = "Primary NHANES cohort • Mean DII with ±1 SD error bars",
+    x = "Youth Age Band (Years)",
+    y = "Mean Dietary Inflammatory Index (DII)",
+    fill = "Sex"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
+```
+
+#### Joining Primary DII With Screened Adults Across the Lifecourse
+
+By joining DII from the Primary source onto the Final post screening data via the shared participant identifier (SEQN) and binding the youth and adult cohorts together, we can trace dietary inflammation across the entire lifespan:
+
+Youth vs. Adulthood: Mean DII is highest in childhood and adolescence, then drops lower among adults without RA.
+
+Persistent Sex Difference: Females consistently show higher mean DII than males across nearly every age bracket, aligning with the higher clinical burden of RA in women.
+
+RA vs. No RA in Adulthood: Within every adult age bracket (20-34 through 65-80) and for both sexes, adults with RA consume a more pro-inflammatory diet (higher mean DII) than adults without RA, even though they report eating fewer total calories.
+
+```{r}
+lifecourse_dii_vars <- primary_nhanes %>%
+  mutate(
+    age_band = cut(
+      RIDAGEYR,
+      breaks = c(-1, 5, 11, 17, 34, 49, 64, 80),
+      labels = c("0-5", "6-11", "12-17", "20-34", "35-49", "50-64", "65-80")
+    ),
+    sex_label = factor(
+      RIAGENDR,
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    )
+  )
+lifecourse_dii_df <- lifecourse_dii_vars %>%
+  filter(
+    !is.na(RIDAGEYR),
+    !is.na(age_band),
+    !is.na(sex_label),
+    !is.na(DII)
+  )
+lifecourse_dii_summary <- lifecourse_dii_df %>%
+  group_by(age_band, sex_label, .drop = FALSE) %>%
+  summarise(
+    n = n(),
+    mean_dii = mean(DII),
+    sd_dii = sd(DII),
+    .groups = "drop"
+  )
+
+ggplot(lifecourse_dii_summary, aes(x = age_band, y = mean_dii, fill = sex_label)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  geom_errorbar(
+    aes(ymin = mean_dii - sd_dii, ymax = mean_dii + sd_dii),
+    position = position_dodge(width = 0.72),
+    width = 0.2,
+    color = "grey30"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+  geom_vline(xintercept = 3.5, linetype = "dashed", color = "grey45") +
+  labs(
+    title = "Dietary Inflammatory Index (DII) From Childhood Through Adulthood",
+    subtitle = "Primary NHANES cohort • Mean DII (±1 SD) by age band and sex (dashed line marks 17 vs. 20+)",
+    x = "Age Band (Years)",
+    y = "Mean Dietary Inflammatory Index (DII)",
+    fill = "Sex"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 20, hjust = 1),
+    panel.grid.minor = element_blank()
+  )
+```
+
+
+
+```{r}
+lifecourse_dii_df <- bind_rows(
+  primary_nhanes %>%
+    filter(!is.na(RIDAGEYR), RIDAGEYR < 18, !is.na(RIAGENDR), !is.na(DII)) %>%
+    mutate(
+      age_band = cut(
+        RIDAGEYR,
+        breaks = c(-1, 5, 11, 17),
+        labels = c("0-5", "6-11", "12-17")
+      ),
+      sex_label = factor(RIAGENDR, levels = c(1, 2), labels = c("Male", "Female")),
+      stack_group = "Youth (<18)"
+    ) %>%
+    filter(!is.na(age_band)) %>%
+    select(SEQN, age_band, sex_label, stack_group, DII),
+
+  nhanes_vars %>%
+    left_join(primary_nhanes %>% select(SEQN, DII), by = "SEQN") %>%
+    mutate(
+      age_band = cut(
+        Age,
+        breaks = c(19, 34, 49, 64, 80),
+        labels = c("20-34", "35-49", "50-64", "65-80")
+      ),
+      sex_label = factor(Gender, levels = c("Male", "Female")),
+      stack_group = factor(
+        as.character(ra_status),
+        levels = c("No RA", "RA")
+      )
+    ) %>%
+    filter(!is.na(age_band), !is.na(sex_label), !is.na(stack_group), !is.na(DII)) %>%
+    select(SEQN, age_band, sex_label, stack_group, DII)
+) %>%
+  mutate(
+    age_band = factor(
+      age_band,
+      levels = c("0-5", "6-11", "12-17", "20-34", "35-49", "50-64", "65-80")
+    ),
+    stack_group = factor(
+      stack_group,
+      levels = c("Youth (<18)", "No RA", "RA")
+    )
+  )
+
+lifecourse_stacked_summary <- lifecourse_dii_df %>%
+  group_by(age_band, sex_label, stack_group, .drop = FALSE) %>%
+  summarise(
+    n = n(),
+    mean_dii = mean(DII),
+    .groups = "drop"
+  ) %>%
+  filter(n > 0)
+
+ggplot(
+  lifecourse_stacked_summary,
+  aes(x = age_band, y = mean_dii, fill = stack_group)
+) +
+  geom_col(
+    position = position_dodge(width = 0.72, preserve = "single"),
+    width = 0.34
+  ) +
+  geom_vline(xintercept = 3.5, linetype = "dashed", color = "grey45") +
+  facet_wrap(~ sex_label) +
+  scale_fill_manual(
+    values = c(
+      "Youth (<18)" = "#8da0cb",
+      "No RA" = "#66c2a5",
+      "RA" = "#fc8d62"
+    )
+  ) +
+  labs(
+    title = "Lifecourse Dietary Inflammatory Index (DII) Across Youth and Adults",
+    subtitle = "Mean DII by age band and sex • Ages 18–19 excluded to align with 20–80 RA cohort",
+    x = "Age Band (Years)",
+    y = "Mean DII Score",
+    fill = "Group"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 20, hjust = 1),
+    panel.grid.minor = element_blank()
+  )
+```
+
+#### Breaking Down Individual Nutrients: Are People With RA Actually Eating Worse?
+
+Because the Dietary Inflammatory Index (`DII`) scores are consistently higher in the RA group across age brackets, it is easy to assume people with RA must be eating dramatically worse day to day—consuming far more fat, far less fiber, or wildly different macronutrient ratios. Plotting individual daily intake across every participant for protein, carbohydrates, fat, fiber, and caffeine challenges that assumption. Keep in mind that these five items are unadjusted raw daily amounts and DII pulls from a wider set of dietary components and balances overall inflammatory potential rather than looking only at raw totals of these five nutrients.
+
+Across all five nutrients, the median lines for the `RA` and `No RA` groups sit at almost the exact same levels, with heavily overlapping distributions.
+
+People with RA do not appear to be eating radically unhealthier diets than the rest of the adult population. Instead, higher `DII` scores reflect smaller cumulative differences in nutrient balance and anti-inflammatory food density, combined with systemic inflammation and metabolic factors rather than obvious overconsumption of fat or stimulants.
+
+```{r}
+nutr_indiv_df <- nhanes_vars %>%
+  filter(
+    !is.na(ra_status),
+    !is.na(ProteinConsumption),
+    !is.na(CarbohydrateConsumption),
+    !is.na(FatConsumption),
+    !is.na(FiberConsumption),
+    !is.na(CaffeineConsumption)
+  ) %>%
+  select(
+    ra_status,
+    Protein = ProteinConsumption,
+    Carbohydrates = CarbohydrateConsumption,
+    Fat = FatConsumption,
+    Fiber = FiberConsumption,
+    Caffeine = CaffeineConsumption
+  ) %>%
+  pivot_longer(
+    cols = c(Protein, Carbohydrates, Fat, Fiber, Caffeine),
+    names_to = "nutrient",
+    values_to = "intake"
+  ) %>%
+  mutate(
+    nutrient = factor(
+      nutrient,
+      levels = c("Protein", "Carbohydrates", "Fat", "Fiber", "Caffeine")
+    )
+  )
+
+ggplot(nutr_indiv_df, aes(x = ra_status, y = intake, color = ra_status)) +
+  geom_jitter(
+    width = 0.22,
+    height = 0,
+    alpha = 0.08,
+    size = 0.8
+  ) +
+  stat_summary(
+    fun = median,
+    geom = "crossbar",
+    width = 0.45,
+    linewidth = 0.7,
+    color = "grey15"
+  ) +
+  facet_wrap(~ nutrient, scales = "free_y", ncol = 3) +
+  scale_color_manual(values = c("No RA" = "#66c2a5", "RA" = "#fc8d62")) +
+  labs(
+    title = "Individual Nutrient and Caffeine Intake by RA Status",
+    subtitle = "Screened NHANES cohort • Each dot is one participant; horizontal bar shows group median",
+    x = NULL,
+    y = "Daily Intake (g or mg)",
+    color = "Status"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "none",
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+## Part 4: Genomic Risk Architecture (GWAS Summary) 
+
+#### Mapping RA-Associated Variants Across Chromosomes
+
+While NHANES highlights metabolic and dietary correlates in a population sample, Rheumatoid Arthritis also has a well-established genetic component. Filtering the EBI GWAS Catalog summary statistics for suggestive and genome-wide significant associations ($p < 1 \times 10^{-5}$) maps the distribution, effect size (beta), and statistical strength ($-\log_{10} p$) of risk locations across chromosomes.
+
+```{r}
+#| include: false
+
+gwas_url <- "https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST000001-GCST001000/GCST000679/harmonised/20453842-GCST000679-EFO_0000685-Build37.f.tsv.gz"
+df <- tempfile(fileext = ".tsv.gz")
+
+download(gwas_url, df, mode = "wb")
+
+ra_hits <- read_tsv(
+  df,
+  col_select = c(
+    chromosome, base_pair_location, variant_id,
+    effect_allele, other_allele, p_value, beta, odds_ratio, standard_error
+  ),
+  show_col_types = FALSE
+) %>%
+  filter(!is.na(p_value), p_value < 1e-5) %>%
+  mutate(neg_log10_p = -log10(p_value))
+
+file_delete(df)
+```
+
+```{r}
+chr_levels <- c(as.character(1:22), "X", "Y")
+
+snp_chr_df <- ra_hits %>%
+  mutate(
+    chr_clean = as.character(chromosome),
+    chr_factor = factor(chr_clean, levels = rev(intersect(chr_levels, unique(chr_clean)))),
+    pos_mb = base_pair_location / 1e6,
+    abs_beta = abs(beta),
+    neg_log10_p = -log10(p_value),
+    neg_log10_p = ifelse(
+      is.infinite(neg_log10_p),
+      max(neg_log10_p[is.finite(neg_log10_p)], na.rm = TRUE),
+      neg_log10_p
+    )
+  ) %>%
+  filter(!is.na(chr_factor), !is.na(pos_mb), !is.na(abs_beta))
+
+
+chr_max_effect <- snp_chr_df %>%
+  group_by(chr_clean) %>%
+  summarise(
+    n_snps = n(),
+    max_abs_beta = max(abs_beta, na.rm = TRUE),
+    max_or = max(odds_ratio, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(max_abs_beta))
+
+ggplot(snp_chr_df, aes(x = pos_mb, y = chr_factor)) +
+  # Light horizontal chromosome guide lines
+  geom_line(aes(group = chr_factor), color = "grey80", linewidth = 0.8) +
+  geom_point(
+    aes(color = abs_beta, size = neg_log10_p),
+    alpha = 0.85
+  ) +
+  scale_color_viridis_c(option = "inferno", name = "Effect Size\n(|Beta|)") +
+  scale_size_continuous(name = "Signal\n(-log10 p)", range = c(1.8, 5.5)) +
+  scale_x_continuous(name = "Genomic Position (Mb, GRCh37)") +
+  labs(
+    title = "RA GWAS Variant Locations and Effect Sizes by Chromosome",
+    subtitle = "GCST000679 (p < 1e-5) • Points show position along each chromosome and |Beta| magnitude",
+    y = "Chromosome"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    plot.title = element_text(face = "bold", size = 13),
+    plot.subtitle = element_text(color = "grey35", size = 9.5)
+  )
+```
+
+#### Top Variants by Effect Magnitude (Beta) and Statistical Significance (p-value)
+
+Inspecting the leading variants highlights a dense concentration of top signals on chromosome 6 (the Major Histocompatibility Complex / HLA region, long recognized as the strongest genetic determinant of RA), alongside secondary loci on autosomes such as chromosomes 1, 2, and 8.
+
+```{r}
+top_by_effect <- ra_hits %>%
+  mutate(abs_beta = abs(beta), neg_log10_p = -log10(p_value)) %>%
+  filter(!is.na(abs_beta), !is.na(neg_log10_p)) %>%
+  arrange(desc(abs_beta)) %>%
+  slice_head(n = 15) %>%
+  select(variant_id, chromosome, base_pair_location, beta, abs_beta, odds_ratio, p_value, neg_log10_p)
+
+top_by_pvalue <- ra_hits %>%
+  mutate(abs_beta = abs(beta), neg_log10_p = -log10(p_value)) %>%
+  filter(!is.na(abs_beta), !is.na(neg_log10_p)) %>%
+  arrange(p_value) %>%
+  slice_head(n = 15) %>%
+  select(variant_id, chromosome, base_pair_location, beta, abs_beta, odds_ratio, p_value, neg_log10_p)
+
+knitr::kable(
+  top_by_effect,
+  digits = 3,
+  format.args = list(scientific = TRUE),
+  col.names = c("Variant ID", "Chr", "Base Pair", "Beta", "|Beta|", "Odds Ratio", "P-Value", "-log10(p)"),
+  caption = "Top 15 Variants Ranked by Effect Size (|Beta|)"
+)
+
+knitr::kable(
+  top_by_pvalue,
+  digits = 3,
+  format.args = list(scientific = TRUE),
+  col.names = c("Variant ID", "Chr", "Base Pair", "Beta", "|Beta|", "Odds Ratio", "P-Value", "-log10(p)"),
+  caption = "Top 15 Variants Ranked by Statistical Significance (P-Value)"
+)
+```
+
+## Conclusion, Limitations & Actionable Implications
+
+#### Key Takeaways
+
+* **Dietary Quality Over Raw Calorie Count:** Across every activity tier and adult age bracket, adults with RA exhibit higher BMI and central adiposity (BRI) despite reporting fewer daily calories and showing nearly identical median intake of protein, carbohydrates, fat, fiber, and caffeine compared to adults without RA. Joining DII across datasets reveals that adults with RA consistently eat a more pro-inflammatory diet, showing that nutritional quality and not simple calorie excess is a critical differentiator.
+
+* **Age and Sex Structure Risk Across the Lifespan:** RA prevalence rises steeply with age, while women carry higher pro-inflammatory diet scores (DII) from childhood through older adulthood—aligning with higher female susceptibility to RA.
+
+* **Strong Genetic Clustering on Chromosome 6:** The GWAS data shows that lifestyle factors sit alongside a major genetic signal on chromosome 6 (the HLA region), with smaller risk variants spread across other chromosomes.
+
+#### Study Limitations
+* **Cross-Sectional Design:** Because NHANES surveys people at one point in time, we can't tell whether diet and activity differences came before RA or changed after diagnosis (for example, joint pain limiting vigorous exercise).
+
+* **Self-Reported Recall:** Calorie intake, DII, and physical activity rely on self-reported survey instruments subject to recall bias.
+
+* **Separate Data Sources:** NHANES doesn't include genetic data, so the survey and genetic results are compared side by side rather than combined in one statistical model.
+
+* **Unequal Group Sizes (`No RA` vs. `RA`):** Because RA affects a relatively small percentage of the general population, the `No RA` group is substantially larger than the `RA` group. In participant-level scatter plots, the denser dot cloud and larger number of extreme high-intake outliers in the `No RA` column partly reflect sample size rather than a stricter intake ceiling among RA patients.
+
+#### Practical & Research Implications 
+* **Clinical & Nutrition Guidance:** Weight and metabolic management for patients with RA should prioritize anti-inflammatory dietary patterns (lowering DII via fiber, omega-3s, and minimally processed foods) and joint-friendly physical activity rather than relying solely on calorie restriction.
+
+* **Future Research:** Following people over time with both genetic risk scores and repeated diet/body composition measures could clarify how much an anti-inflammatory diet lowers risk for people who are genetically predisposed.
+
